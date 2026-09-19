@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "pnpm tauri dev",
     "build": "pnpm tauri build",
+    "build:mac": "pnpm tauri build && bash scripts/sign-and-package-macos.sh",
     "tauri": "tauri",
     "dev:renderer": "vite",
     "build:renderer": "vite build",
