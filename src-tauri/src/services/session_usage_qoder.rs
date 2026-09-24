@@ -7,16 +7,18 @@
 //! Deduplication keys `qoder:<request_id>` are recorded in `session_usage_dedup`
 //! to guarantee idempotent sync passes.
 
-use crate::database::{lock_conn, Database};
+use crate::database::{Database, lock_conn};
 use crate::error::AppError;
 use crate::services::session_usage::{
-    metadata_modified_nanos, update_sync_state_on_conn, SessionSyncResult,
+    SessionSyncResult, metadata_modified_nanos, update_sync_state_on_conn,
 };
 use crate::services::sql_helpers::INPUT_TOKEN_SEMANTICS_FRESH;
 use rusqlite::OptionalExtension;
 use rust_decimal::Decimal;
 use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
 use std::fs::{self, File};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -57,34 +59,31 @@ pub(crate) struct ParsedQoderFile {
 
 /// Import usage from every Qoder session file discovered under the projects root.
 pub fn sync_qoder_usage(db: &Database) -> Result<SessionSyncResult, AppError> {
-    let root = qoder_projects_root();
-    if !root.exists() {
-        return Ok(SessionSyncResult {
-            files_scanned: 0,
-            ..Default::default()
-        });
-    }
-    let files = qoder_session_files(&root);
+    let roots = qoder_projects_roots();
+    let files = qoder_session_files(&roots);
     Ok(sync_qoder_files(db, &files))
 }
 
-fn qoder_projects_root() -> PathBuf {
+fn qoder_projects_roots() -> Vec<PathBuf> {
     if let Some(custom) = std::env::var_os("QODER_PROJECTS_DIR") {
         let trimmed = custom.to_string_lossy().trim().to_string();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return vec![PathBuf::from(trimmed)];
         }
     }
-    dirs::home_dir()
+    let home = dirs::home_dir()
         .unwrap_or_else(crate::config::get_home_dir)
-        .join(".qoder")
-        .join("projects")
+        .join(".qoder");
+    vec![home.join("projects"), home.join("cache").join("projects")]
 }
 
-fn qoder_session_files(root: &Path) -> Vec<PathBuf> {
+fn qoder_session_files(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    collect_jsonl_files(root, &mut files);
+    for root in roots {
+        collect_jsonl_files(root, &mut files);
+    }
     files.sort();
+    files.dedup();
     files
 }
 
@@ -210,7 +209,7 @@ fn parse_qoder_file(
     let reader = BufReader::new(file);
     let mut parsed = ParsedQoderFile::default();
 
-    for line_result in reader.lines() {
+    for (line_index, line_result) in reader.lines().enumerate() {
         let line = match line_result {
             Ok(l) => l,
             Err(_) => continue,
@@ -224,11 +223,15 @@ fn parse_qoder_file(
             Err(_) => continue,
         };
 
-        if value.get("type").and_then(Value::as_str) != Some("assistant") {
+        let is_assistant = value.get("type").and_then(Value::as_str) == Some("assistant")
+            || value.get("role").and_then(Value::as_str) == Some("assistant");
+        if !is_assistant {
             continue;
         }
 
-        if let Some(record) = parse_assistant_record(&value, file_modified_seconds) {
+        if let Some(record) =
+            parse_assistant_record(&value, file_modified_seconds, file_path, line_index + 1)
+        {
             parsed.records.push(record);
         }
     }
@@ -236,7 +239,12 @@ fn parse_qoder_file(
     Ok(parsed)
 }
 
-fn parse_assistant_record(value: &Value, file_modified_seconds: i64) -> Option<QoderUsageRecord> {
+fn parse_assistant_record(
+    value: &Value,
+    file_modified_seconds: i64,
+    file_path: &Path,
+    line_number: usize,
+) -> Option<QoderUsageRecord> {
     let message = value.get("message");
     let usage = message
         .and_then(|m| m.get("usage"))
@@ -280,7 +288,10 @@ fn parse_assistant_record(value: &Value, file_modified_seconds: i64) -> Option<Q
         .unwrap_or(uuid);
 
     let request_id = if raw_request_id.is_empty() {
-        format!("{REQUEST_ID_PREFIX}{}", uuid::Uuid::new_v4())
+        let mut hasher = DefaultHasher::new();
+        file_path.to_string_lossy().hash(&mut hasher);
+        line_number.hash(&mut hasher);
+        format!("{REQUEST_ID_PREFIX}fallback-{:016x}", hasher.finish())
     } else {
         format!("{REQUEST_ID_PREFIX}{raw_request_id}")
     };
@@ -905,5 +916,76 @@ mod tests {
             result.errors
         );
         Ok(())
+    }
+
+    #[test]
+    fn qoder_role_assistant_format_is_imported() -> Result<(), AppError> {
+        let _guard = lock_qoder_env();
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("role-format.jsonl");
+        fs::write(
+            &file,
+            serde_json::json!({
+                "role": "assistant",
+                "sessionId": "role-session",
+                "message": {"content": [{"type": "text", "text": "role response"}]}
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let original = std::env::var_os("QODER_PROJECTS_DIR");
+        std::env::set_var("QODER_PROJECTS_DIR", temp.path());
+        let db = Database::memory()?;
+        let result = sync_qoder_usage(&db)?;
+        match original {
+            Some(v) => std::env::set_var("QODER_PROJECTS_DIR", v),
+            None => std::env::remove_var("QODER_PROJECTS_DIR"),
+        }
+
+        assert_eq!(result.imported, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn qoder_fallback_request_id_is_stable_across_parses() -> Result<(), AppError> {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("stable.jsonl");
+        fs::write(
+            &file,
+            serde_json::json!({
+                "role": "assistant",
+                "message": {"content": "stable response"}
+            })
+            .to_string()
+                + "\n",
+        )
+        .unwrap();
+
+        let first = parse_qoder_file(&file, 1)?.records;
+        let second = parse_qoder_file(&file, 1)?.records;
+        assert_eq!(first.len(), 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(first[0].request_id, second[0].request_id);
+        Ok(())
+    }
+
+    #[test]
+    fn qoder_cache_projects_root_is_scanned() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_root = temp
+            .path()
+            .join("cache/projects/project/conversation-history");
+        fs::create_dir_all(&cache_root).unwrap();
+        let file = cache_root.join("session.jsonl");
+        fs::write(&file, "{}\n").unwrap();
+
+        let roots = vec![
+            temp.path().join("projects"),
+            temp.path().join("cache/projects"),
+        ];
+        let files = qoder_session_files(&roots);
+        assert_eq!(files, vec![file]);
     }
 }
